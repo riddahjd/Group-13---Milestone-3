@@ -4,14 +4,22 @@ from pathlib import Path
 
 from cache_calculations import calculate_cache
 from memory_calculations import calculate_memory
-from output import write_results
+from output import (
+    write_results,
+    append_m2_results,
+    append_m3_results
+)
 
 from page_table import PageTable
 from physical_memory import PhysicalMemory
 from trace_reader import read_trace
+from cpi_calculator import CPICalculator
+from cache import Cache
 
 
 TEAM_NUMBER = "13"
+PAGE_SIZE = 4096
+DATA_ACCESS_SIZE = 4
 
 
 def parse_time_slice(value):
@@ -33,7 +41,7 @@ def parse_time_slice(value):
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="Simulate virtual memory and calculate cache and physical-memory values."
+        description="Virtual Memory and Cache Simulator"
     )
 
     parser.add_argument(
@@ -97,7 +105,7 @@ def build_parser():
         type=int,
         choices=[1, 2, 3],
         default=1,
-        help="Simulation output run number: 1, 2, or 3"
+        help="Simulation output number"
     )
 
     return parser
@@ -107,11 +115,11 @@ def validate_arguments(args):
     if args.cache_size <= 0:
         raise ValueError("Cache size must be positive.")
 
-    if args.block_size <= 0:
-        raise ValueError("Block size must be positive.")
+    if args.block_size not in (4, 8, 16, 32, 64):
+        raise ValueError("Invalid cache block size.")
 
-    if args.associativity <= 0:
-        raise ValueError("Associativity must be positive.")
+    if args.associativity not in (1, 2, 4, 8, 16):
+        raise ValueError("Invalid associativity.")
 
     if args.physical_memory <= 0:
         raise ValueError("Physical memory must be positive.")
@@ -134,7 +142,10 @@ def initialize_statistics():
         "virtual_pages_mapped": 0,
         "page_table_hits": 0,
         "pages_from_free": 0,
-        "total_page_faults": 0
+        "total_page_faults": 0,
+        "total_addresses": 0,
+        "instruction_bytes": 0,
+        "srcdst_bytes": 0
     }
 
 
@@ -142,13 +153,11 @@ def initialize_processes(trace_files):
     processes = []
 
     for process_id, trace_file in enumerate(trace_files):
-        page_table = PageTable(process_id)
-
         process = {
             "process_id": process_id,
             "trace_file": trace_file,
             "instruction_iterator": iter(read_trace(trace_file)),
-            "page_table": page_table,
+            "page_table": PageTable(process_id),
             "instructions_processed": 0,
             "finished": False,
             "final_page_table_usage": None
@@ -159,17 +168,18 @@ def initialize_processes(trace_files):
     return processes
 
 
-def process_memory_access(
+def translate_address(
     process,
     processes,
-    address,
+    virtual_address,
     physical_memory,
+    cache,
+    cpi,
     statistics
 ):
-    if address is None or address == 0:
-        return
-
-    virtual_page = address // 4096
+    # Convert a virtual address into a physical address.
+    virtual_page = virtual_address // PAGE_SIZE
+    page_offset = virtual_address % PAGE_SIZE
 
     page_table = process["page_table"]
 
@@ -179,35 +189,124 @@ def process_memory_access(
 
     if physical_page is not None:
         statistics["page_table_hits"] += 1
-        return
-
-    allocation = physical_memory.allocate(
-        process["process_id"],
-        virtual_page
-    )
-
-    physical_page = allocation["physical_page"]
-
-    evicted_process_id = allocation.get("evicted_process_id")
-    evicted_virtual_page = allocation.get("evicted_virtual_page")
-
-    if evicted_process_id is None:
-        statistics["pages_from_free"] += 1
 
     else:
+        # Every unmapped virtual page causes a page fault.
         statistics["total_page_faults"] += 1
+        cpi.record_page_fault()
 
-        for old_process in processes:
-            if old_process["process_id"] == evicted_process_id:
-                old_process["page_table"].unmap_page(
-                    evicted_virtual_page
-                )
-                break
+        allocation = physical_memory.allocate(
+            process["process_id"],
+            virtual_page
+        )
 
-    page_table.map_page(
-        virtual_page,
-        physical_page
-    )
+        physical_page = allocation["physical_page"]
+
+        evicted_process_id = allocation["evicted_process_id"]
+        evicted_virtual_page = allocation["evicted_virtual_page"]
+
+        if evicted_process_id is None:
+            statistics["pages_from_free"] += 1
+
+        else:
+            # Invalidate cache blocks belonging to the reclaimed frame.
+            cache.invalidate_page(physical_page)
+
+            # Remove the old virtual-to-physical mapping.
+            for old_process in processes:
+                if old_process["process_id"] == evicted_process_id:
+                    old_process["page_table"].unmap_page(
+                        evicted_virtual_page
+                    )
+                    break
+
+        page_table.map_page(
+            virtual_page,
+            physical_page
+        )
+
+    return physical_page * PAGE_SIZE + page_offset
+
+
+def access_physical_range(
+    physical_address,
+    size,
+    access_type,
+    cache,
+    cpi,
+    block_size
+):
+    # Process each cache block touched by this memory range.
+    current_address = physical_address
+    remaining = size
+
+    while remaining > 0:
+        bytes_remaining = (
+            block_size - (current_address % block_size)
+        )
+
+        bytes_to_access = min(
+            remaining,
+            bytes_remaining
+        )
+
+        # Cache access returns True for a hit and False for a miss.
+        hit = cache.access(current_address)
+
+        cpi.record_cache_access(
+            hit,
+            access_type
+        )
+
+        current_address += bytes_to_access
+        remaining -= bytes_to_access
+
+
+def process_memory_range(
+    process,
+    processes,
+    virtual_address,
+    size,
+    access_type,
+    physical_memory,
+    cache,
+    cpi,
+    statistics,
+    block_size
+):
+    # Split an access when it crosses a virtual page boundary.
+    current_address = virtual_address
+    remaining = size
+
+    while remaining > 0:
+        page_offset = current_address % PAGE_SIZE
+
+        bytes_in_page = min(
+            remaining,
+            PAGE_SIZE - page_offset
+        )
+
+        physical_address = translate_address(
+            process,
+            processes,
+            current_address,
+            physical_memory,
+            cache,
+            cpi,
+            statistics
+        )
+
+        access_physical_range(
+            physical_address,
+            bytes_in_page,
+            access_type,
+            cache,
+            cpi,
+            block_size
+        )
+
+        current_address += bytes_in_page
+        remaining -= bytes_in_page
 
 
 def process_instruction(
@@ -215,48 +314,101 @@ def process_instruction(
     processes,
     instruction,
     physical_memory,
-    statistics
+    cache,
+    cpi,
+    statistics,
+    block_size
 ):
-    # Process the instruction address.
-    process_memory_access(
+    eip = instruction["eip"]
+    instruction_length = instruction["length"]
+
+    if instruction_length <= 0:
+        raise ValueError("Instruction length must be positive.")
+
+    # Count the instruction.
+    cpi.record_instruction()
+
+    statistics["total_addresses"] += 1
+    statistics["instruction_bytes"] += instruction_length
+
+    # Fetch the instruction from memory.
+    process_memory_range(
         process,
         processes,
-        instruction.get("eip"),
+        eip,
+        instruction_length,
+        "instruction",
         physical_memory,
-        statistics
+        cache,
+        cpi,
+        statistics,
+        block_size
     )
 
-    # Process the destination memory address.
-    process_memory_access(
-        process,
-        processes,
-        instruction.get("dst"),
-        physical_memory,
-        statistics
-    )
+    # Add the instruction execution cost.
+    cpi.record_instruction_execution()
 
-    # Process the source memory address.
-    process_memory_access(
-        process,
-        processes,
-        instruction.get("src"),
-        physical_memory,
-        statistics
-    )
+    # Process destination memory access.
+    dst_address = instruction.get("dst")
+
+    if dst_address is not None:
+        statistics["total_addresses"] += 1
+        statistics["srcdst_bytes"] += DATA_ACCESS_SIZE
+
+        cpi.record_effective_address()
+
+        process_memory_range(
+            process,
+            processes,
+            dst_address,
+            DATA_ACCESS_SIZE,
+            "data",
+            physical_memory,
+            cache,
+            cpi,
+            statistics,
+            block_size
+        )
+
+    # Process source memory access.
+    src_address = instruction.get("src")
+
+    if src_address is not None:
+        statistics["total_addresses"] += 1
+        statistics["srcdst_bytes"] += DATA_ACCESS_SIZE
+
+        cpi.record_effective_address()
+
+        process_memory_range(
+            process,
+            processes,
+            src_address,
+            DATA_ACCESS_SIZE,
+            "data",
+            physical_memory,
+            cache,
+            cpi,
+            statistics,
+            block_size
+        )
 
     process["instructions_processed"] += 1
 
 
-def finish_process(process, physical_memory):
-    # Save page table usage before releasing physical memory.
+def finish_process(process, physical_memory, cache):
+    # Save page table usage before freeing the process pages.
     process["final_page_table_usage"] = (
         process["page_table"].get_usage()
     )
 
-    # Release all physical pages belonging to this process.
-    physical_memory.free_process(
+    # Release the process's physical pages.
+    freed_pages = physical_memory.free_process(
         process["process_id"]
     )
+
+    # Invalidate cache blocks for every released physical page.
+    for physical_page in freed_pages:
+        cache.invalidate_page(physical_page)
 
     process["finished"] = True
 
@@ -265,12 +417,15 @@ def run_scheduler(
     processes,
     instructions_per_time_slice,
     physical_memory,
-    statistics
+    cache,
+    cpi,
+    statistics,
+    block_size
 ):
+    # Give each process its assigned instruction time slice.
     while any(not process["finished"] for process in processes):
 
         for process in processes:
-
             if process["finished"]:
                 continue
 
@@ -280,7 +435,6 @@ def run_scheduler(
                 instructions_per_time_slice == -1
                 or instructions_executed < instructions_per_time_slice
             ):
-
                 try:
                     instruction = next(
                         process["instruction_iterator"]
@@ -289,7 +443,8 @@ def run_scheduler(
                 except StopIteration:
                     finish_process(
                         process,
-                        physical_memory
+                        physical_memory,
+                        cache
                     )
                     break
 
@@ -298,13 +453,13 @@ def run_scheduler(
                     processes,
                     instruction,
                     physical_memory,
-                    statistics
+                    cache,
+                    cpi,
+                    statistics,
+                    block_size
                 )
 
                 instructions_executed += 1
-
-            if not process["finished"]:
-                continue
 
 
 def calculate_process_usage(processes, memory_results):
@@ -322,7 +477,6 @@ def calculate_process_usage(processes, memory_results):
     ) / 8
 
     for process in processes:
-
         usage = process["final_page_table_usage"]
 
         used_entries = usage["used_entries"]
@@ -342,75 +496,10 @@ def calculate_process_usage(processes, memory_results):
     return process_usage
 
 
-def append_m2_results(
-    output_file,
-    memory_results,
-    statistics,
-    process_usage
-):
-    with open(output_file, "a", encoding="utf-8") as file:
-
-        file.write("\n")
-        file.write("MILESTONE 2 - VIRTUAL MEMORY RESULTS\n")
-        file.write("-------------------------------------\n")
-
-        file.write(
-            f"Physical Pages Used By SYSTEM: "
-            f"{memory_results['os_reserved_pages']}\n"
-        )
-
-        file.write(
-            f"Pages Available to User: "
-            f"{memory_results['user_available_pages']}\n"
-        )
-
-        file.write(
-            f"Virtual Pages Mapped: "
-            f"{statistics['virtual_pages_mapped']}\n"
-        )
-
-        file.write(
-            f"Page Table Hits: "
-            f"{statistics['page_table_hits']}\n"
-        )
-
-        file.write(
-            f"Pages from Free: "
-            f"{statistics['pages_from_free']}\n"
-        )
-
-        file.write(
-            f"Total Page Faults: "
-            f"{statistics['total_page_faults']}\n"
-        )
-
-        file.write("\n")
-        file.write("PAGE TABLE USAGE PER PROCESS\n")
-        file.write("----------------------------\n")
-
-        for usage in process_usage:
-
-            file.write(
-                f"Process {usage['process_id'] + 1}:\n"
-            )
-
-            file.write(
-                f"Used Page Table Entries: "
-                f"{usage['used_page_table_entries']}\n"
-            )
-
-            file.write(
-                f"Page Table Wasted: "
-                f"{usage['page_table_wasted']:.2f} bytes\n"
-            )
-
-            file.write("\n")
-
-
 def run_simulation(args):
     validate_arguments(args)
 
-    # Calculate the Milestone 1 cache results.
+    # Calculate the M1 cache values.
     cache_results = calculate_cache(
         cache_size_kb=args.cache_size,
         block_size=args.block_size,
@@ -418,41 +507,53 @@ def run_simulation(args):
         physical_memory_mb=args.physical_memory
     )
 
-    # Calculate the Milestone 1 memory results.
+    # Calculate the M1 physical memory values.
     memory_results = calculate_memory(
         physical_memory_mb=args.physical_memory,
         os_percent=args.os_percent,
         num_processes=len(args.trace)
     )
 
-    # Initialize physical memory.
+    # Initialize physical memory using the existing M2 class.
     physical_memory = PhysicalMemory(
         total_pages=memory_results["total_physical_pages"],
         system_pages=memory_results["os_reserved_pages"],
         replacement_policy=args.replacement
     )
 
-    # Initialize processes and their page tables.
-    processes = initialize_processes(args.trace)
+    # Initialize the M3 cache.
+    cache = Cache(
+        cache_size_kb=args.cache_size,
+        block_size=args.block_size,
+        associativity=args.associativity,
+        replacement_policy=args.replacement
+    )
 
-    # Initialize virtual memory statistics.
+    # Initialize the CPI calculator.
+    cpi = CPICalculator(args.block_size)
+
+    # Initialize processes and virtual memory statistics.
+    processes = initialize_processes(args.trace)
     statistics = initialize_statistics()
 
-    # Run the process scheduler.
+    # Run the complete simulation.
     run_scheduler(
         processes,
         args.time_slice,
         physical_memory,
-        statistics
+        cache,
+        cpi,
+        statistics,
+        args.block_size
     )
 
-    # Calculate page table usage for each process.
+    # Calculate page table usage.
     process_usage = calculate_process_usage(
         processes,
         memory_results
     )
 
-    # Prepare the original Milestone 1 output.
+    # Prepare M1 input parameters.
     inputs = {
         "cache_size_kb": args.cache_size,
         "block_size": args.block_size,
@@ -463,8 +564,7 @@ def run_simulation(args):
         "instructions_per_time_slice": args.time_slice
     }
 
-    output_directory = "output"
-
+    # Create the output file.
     output_file = write_results(
         team_number=TEAM_NUMBER,
         trace_files=args.trace,
@@ -472,10 +572,10 @@ def run_simulation(args):
         cache_results=cache_results,
         memory_results=memory_results,
         run_number=args.run,
-        output_directory=output_directory
+        output_directory="output"
     )
 
-    # Append the Milestone 2 virtual memory results.
+    # Append the M2 results.
     append_m2_results(
         output_file,
         memory_results,
@@ -483,7 +583,27 @@ def run_simulation(args):
         process_usage
     )
 
-    print(f"Simulation completed. Output saved to: {output_file}")
+    # Collect M3 cache and CPI statistics.
+    cache_statistics = cache.get_statistics()
+    cpi_results = cpi.get_results()
+
+    # Append the M3 results.
+    append_m3_results(
+        output_file,
+        cache_statistics,
+        cpi_results,
+        statistics
+    )
+
+    print("\nSimulation completed.")
+    print(f"Instructions: {cpi_results['instruction_count']}")
+    print(f"Cache accesses: {cache_statistics['total_accesses']}")
+    print(f"Cache hits: {cache_statistics['hits']}")
+    print(f"Cache misses: {cache_statistics['misses']}")
+    print(f"Page faults: {statistics['total_page_faults']}")
+    print(f"Total cycles: {cpi_results['total_cycles']}")
+    print(f"CPI: {cpi_results['cpi']:.4f}")
+    print(f"Output saved to: {output_file}")
 
 
 def main():
@@ -493,7 +613,12 @@ def main():
     try:
         run_simulation(args)
 
-    except (ValueError, FileNotFoundError, KeyError) as error:
+    except (
+        ValueError,
+        FileNotFoundError,
+        KeyError,
+        AttributeError
+    ) as error:
         print(f"Error: {error}")
         sys.exit(1)
 
