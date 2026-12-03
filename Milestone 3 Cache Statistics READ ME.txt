@@ -1,0 +1,16 @@
+ Rudy - Milestone 3: Cache Statistics
+
+
+ Connecting it to `cache.py`
+cache code should create a `CacheStatistics` object and call `record_access()` once for each cache block accessed.
+
+python- 
+from cache_statistics import CacheStatistics
+
+stats = CacheStatistics(cache_size_kb, block_size, associativity)
+stats.record_access(True)  # Cache hit
+stats.record_access(False, set_index, way_index, was_valid)  # Cache miss
+```
+
+Use `stats.get_statistics()` to get the results. For page removal, call `stats.invalidate_page(physical_page, cache_sets)`. The `cache_sets` argument should be a list of sets containing line dictionaries with `tag` and `valid` keys.
+
